@@ -36,6 +36,7 @@ SITE_URL = os.environ["SITE_URL"].rstrip("/")
 SITE_TOKEN = os.environ["SITE_TOKEN"]
 WORK_BASE = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "taaft"
 OUTPUT_DIR = Path(os.environ.get("RUNNER_OUTPUT_DIR", "") or ROOT / "outputs")
+PROFILE_DIR = Path(os.environ.get("RUNNER_PROFILE_DIR", "") or ROOT / ".taaft_chrome_profile")
 
 
 def api(method: str, path: str, **kwargs) -> requests.Response:
@@ -101,21 +102,33 @@ def _fetch_session(work_dir: Path) -> Path:
     return session_path
 
 
+def provider_for(work_dir: Path) -> TaaftProvider:
+    """Prefer the site's uploaded session, fall back to this machine's Chrome.
+
+    A queue-only site usually has no session file: the login lives in the
+    browser profile here, which is also the only place TAAFT's IP-bound
+    clearance is valid.
+    """
+    common = {
+        "enabled": True,
+        "poll_seconds": 20,
+        "job_timeout_seconds": 3600,
+        "tier": "quality",
+        "orientation": "landscape",
+    }
+    try:
+        session_path = _fetch_session(work_dir)
+    except Exception as exc:  # noqa: BLE001
+        log(f"site session unavailable ({exc}); rendering with the local profile")
+        return TaaftProvider(profile_dir=PROFILE_DIR, headless=False, **common)
+    return TaaftProvider(storage_state_path=session_path, headless=True, **common)
+
+
 def render_job(job_id: str) -> None:
     work_dir = WORK_BASE / job_id
     job = api("GET", f"/api/jobs/{job_id}").json()
 
-    session_path = _fetch_session(work_dir)
-
-    provider = TaaftProvider(
-        enabled=True,
-        storage_state_path=session_path,
-        headless=True,
-        poll_seconds=20,
-        job_timeout_seconds=3600,
-        tier="quality",
-        orientation="landscape",
-    )
+    provider = provider_for(work_dir)
 
     error: str | None = None
     try:
