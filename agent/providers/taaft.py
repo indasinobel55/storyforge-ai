@@ -280,11 +280,23 @@ class TaaftProvider(VideoProvider):
         return page.evaluate("window.VIDEOGEN_GENERATOR_CONFIG || {}")
 
     def _set_tier(self, page, tier: str) -> None:
+        # TAAFT's markup varies by account: some expose only one tier, and the
+        # pill row is collapsed (present in the DOM, zero-size, aria-checked
+        # true) instead of hidden. Clicking such a pill always times out, so an
+        # already-selected tier counts as set and an absent one is not an error.
         tier = tier if tier in {"fast", "quality"} else "quality"
-        button = page.locator(f'.videogen_pill[data-videogen-tier="{tier}"]')
-        if button.count() == 0:
-            raise GenerationError(f"Tier button not found: {tier}")
-        button.click()
+        for candidate in (tier, "quality"):
+            button = page.locator(f'.videogen_pill[data-videogen-tier="{candidate}"]')
+            if button.count() == 0:
+                continue
+            pill = button.first
+            selected = pill.get_attribute("aria-checked") == "true" or "selected" in (
+                pill.get_attribute("class") or ""
+            )
+            if selected or not pill.is_visible():
+                return
+            pill.click()
+            return
 
     def _set_orientation(self, page, orientation: str) -> None:
         orientation = orientation if orientation in {"landscape", "portrait"} else "landscape"

@@ -1,16 +1,25 @@
-"""TAAFT job runner.
+"""TAAFT job runner driven over HTTP.
 
 Default mode (used by GitHub Actions): the job id comes from the JOB_ID env
 var and a single job is rendered.
 
-Poll mode (used by an always-on external runner, e.g. Oracle free VM): set
-``RUNNER_MODE=poll``; the process loops forever, claiming queued jobs from
-the site (``POST /api/jobs/{id}/claim``) and rendering them one at a time.
+Poll mode (used by an always-on external runner): set ``RUNNER_MODE=poll``;
+the process loops forever, claiming queued jobs from the site
+(``POST /api/jobs/{id}/claim``) and rendering them one at a time.
+
+The scene sequence itself lives in ``taaft_site/render.py`` so this runner and
+the site's embedded agent (``taaft_site/embedded.py``) behave identically.
+
+Poll mode also runs the story producer: with ``JOB_DISPATCH=none`` the site is
+only a queue, so the :class:`Autopilot` has to live beside the renderer. It
+queues the next story whenever nothing is waiting and creates jobs over the
+HTTP API. Finished scenes are copied to ``RUNNER_OUTPUT_DIR`` (default
+``outputs/``) before upload, because the site's storage is ephemeral.
 """
 
 from __future__ import annotations
 
-import json
+import shutil
 import os
 import time
 from pathlib import Path
@@ -19,21 +28,20 @@ import requests
 
 from agent.core.errors import AgentError
 from agent.providers.taaft import TaaftProvider
-from taaft_site.worker import extract_last_frame, normalize_clip
+from taaft_site.autopilot import Autopilot
+from taaft_site.render import log, render_job as render_scenes
 
+ROOT = Path(__file__).resolve().parents[1]
 SITE_URL = os.environ["SITE_URL"].rstrip("/")
 SITE_TOKEN = os.environ["SITE_TOKEN"]
 WORK_BASE = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "taaft"
+OUTPUT_DIR = Path(os.environ.get("RUNNER_OUTPUT_DIR", "") or ROOT / "outputs")
 
 
 def api(method: str, path: str, **kwargs) -> requests.Response:
     headers = kwargs.pop("headers", {})
     headers["X-Site-Token"] = SITE_TOKEN
     return requests.request(method, f"{SITE_URL}{path}", headers=headers, timeout=120, **kwargs)
-
-
-def log(msg: str) -> None:
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
 def progress(job_id: str, scene: int, status: str, generation_id: str | None = None) -> None:
@@ -56,13 +64,31 @@ def upload_file(job_id: str, scene: int, path: Path) -> None:
                 r = api("POST", f"/api/jobs/{job_id}/files/{path.name}",
                         files={"file": (path.name, f, "video/mp4")})
             if r.status_code == 200:
-                progress(job_id, scene, "done", None)
                 return
             log(f"upload HTTP {r.status_code}: {r.text[:200]}")
         except Exception as exc:  # noqa: BLE001
             log(f"upload failed: {exc}")
         time.sleep(10 * (attempt + 1))
     raise AgentError(f"could not upload {path.name}")
+
+
+def keep_local_copy(job_id: str, path: Path) -> None:
+    """Archive the clip on this machine before it goes to the site.
+
+    The site's DATA_DIR is wiped on every restart, deploy and free-tier sleep,
+    so without this copy the only render of a film can disappear.
+    """
+    try:
+        target = OUTPUT_DIR / job_id
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target / path.name)
+    except Exception as exc:  # noqa: BLE001
+        log(f"local copy failed for {path.name}: {exc}")
+
+
+def save_scene(job_id: str, scene: int, path: Path) -> None:
+    keep_local_copy(job_id, path)
+    upload_file(job_id, scene, path)
 
 
 def _fetch_session(work_dir: Path) -> Path:
@@ -78,9 +104,6 @@ def _fetch_session(work_dir: Path) -> Path:
 def render_job(job_id: str) -> None:
     work_dir = WORK_BASE / job_id
     job = api("GET", f"/api/jobs/{job_id}").json()
-    prompt = job["prompt"]
-    scene_count = int(job["scene_count"])
-    log(f"job {job_id}: {scene_count} scene(s)")
 
     session_path = _fetch_session(work_dir)
 
@@ -96,71 +119,16 @@ def render_job(job_id: str) -> None:
 
     error: str | None = None
     try:
-        with provider.session() as page:
-            parent_id: str | None = None
-            parent_clip: Path | None = None
-            for scene in range(1, scene_count + 1):
-                scene_prompt = prompt
-                if scene_count > 1:
-                    scene_prompt = (
-                        f"{prompt}\n\nThis is scene {scene} of {scene_count} of one continuous film. "
-                        "Keep characters, wardrobe, environment, lighting and film style consistent "
-                        "with the previous shot."
-                    )
-                raw = work_dir / f"scene_{scene:02d}_raw.mp4"
-                final = work_dir / f"scene_{scene:02d}.mp4"
-
-                reference: Path | None = None
-                if parent_clip is not None:
-                    progress(job_id, scene, "reference")
-                    reference = extract_last_frame(parent_clip, work_dir / f"frame_{scene - 1:02d}.png")
-
-                generation_id: str | None = None
-                if parent_id is not None:
-                    progress(job_id, scene, "extending")
-                    try:
-                        raw_data = provider._sync_extend(
-                            parent_id, scene_prompt, reference, provider.tier, provider.orientation
-                        )
-                        generation_id = str(raw_data.get("id"))
-                    except Exception as exc:  # noqa: BLE001
-                        log(f"extend failed, falling back to fresh submit: {exc}")
-                        generation_id = None
-                if generation_id is None:
-                    progress(job_id, scene, "submitting")
-                    submit_prompt = provider.REFERENCE_PREFIX + scene_prompt if reference else scene_prompt
-                    raw_data = provider._sync_submit(submit_prompt, provider.tier, provider.orientation, reference)
-                    generation_id = str(raw_data.get("id"))
-
-                progress(job_id, scene, "rendering", generation_id)
-                done = provider._sync_status(generation_id, wait=True)
-                status = str(done.get("status") or "").lower()
-                if status not in {"succeeded", "success", "completed"}:
-                    raise AgentError(
-                        f"scene {scene} render failed: {str(done.get('error') or done.get('status'))[:200]}"
-                    )
-                video_url = done.get("video_url")
-                if not video_url:
-                    raise AgentError(f"scene {scene} finished without a video URL")
-
-                progress(job_id, scene, "downloading")
-                headers = {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140 Safari/537.36",
-                    "Referer": "https://www.thisagentdoesnotexist.com/",
-                }
-                resp = requests.get(video_url, headers=headers, timeout=300)
-                resp.raise_for_status()
-                raw.write_bytes(resp.content)
-
-                progress(job_id, scene, "normalizing")
-                normalize_clip(raw, final)
-                raw.unlink(missing_ok=True)
-
-                progress(job_id, scene, "uploading")
-                upload_file(job_id, scene, final)
-
-                parent_id = generation_id
-                parent_clip = final
+        with provider.session():
+            render_scenes(
+                job=job,
+                provider=provider,
+                work_dir=work_dir,
+                on_progress=lambda scene, status, generation_id: progress(
+                    job_id, scene, status, generation_id
+                ),
+                save_scene=lambda scene, path: save_scene(job_id, scene, path),
+            )
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {exc}"[:600]
         log(f"FAILED: {error}")
@@ -177,38 +145,64 @@ def render_job(job_id: str) -> None:
         raise SystemExit(1)
 
 
-def claim_queued_job() -> str | None:
+def claim_queued_job() -> tuple[str | None, int]:
+    """Claim the oldest queued job; also report how many the site knows about."""
     try:
         listing = api("GET", "/api/jobs").json()
     except Exception as exc:  # noqa: BLE001
         log(f"job list failed: {exc}")
-        return None
-    for job in listing.get("jobs", []):
-        if job.get("status") != "queued":
-            continue
+        return None, -1
+    queued = [j for j in listing.get("jobs") or [] if j.get("status") == "queued"]
+    for job in queued:
         job_id = job.get("job_id")
         if not job_id:
             continue
         try:
             r = api("POST", f"/api/jobs/{job_id}/claim")
             if r.status_code == 200:
-                return job_id
+                return job_id, len(queued)
             log(f"claim {job_id} -> HTTP {r.status_code} {r.text[:150]}")
         except Exception as exc:  # noqa: BLE001
             log(f"claim {job_id} failed: {exc}")
-    return None
+    return None, len(queued)
+
+
+class ApiRunner:
+    """Stand-in for JobRunner so Autopilot can drive a remote queue."""
+
+    def create_job(self, prompt: str, scene_count: int, origin: str = "autopilot") -> dict:
+        r = api("POST", "/api/jobs", json={"prompt": prompt, "scene_count": scene_count})
+        r.raise_for_status()
+        return r.json()
+
+    def forget_job(self, job_id: str) -> None:
+        return None  # the site owns its own job storage
+
+
+def producer() -> Autopilot:
+    """Autopilot whose cursor is kept apart from an embedded site's."""
+    return Autopilot(ApiRunner(), state_path=ROOT / "data" / "runner_autopilot.json")
 
 
 def poll_loop() -> None:
     log(f"poll mode: watching {SITE_URL} for queued jobs")
+    autopilot = producer()
     idle_logged = False
     while True:
-        job_id = claim_queued_job()
+        job_id, known_jobs = claim_queued_job()
         if job_id is None:
             if not idle_logged:
                 log("no queued jobs; idling")
                 idle_logged = True
-            time.sleep(30)
+            fed = None
+            # Only produce into a genuinely empty queue: if the site already
+            # holds jobs we could not claim, adding more would just pile up.
+            if known_jobs == 0:
+                try:
+                    fed = autopilot.feed()
+                except Exception as exc:  # noqa: BLE001
+                    log(f"autopilot feed failed: {type(exc).__name__}: {exc}"[:300])
+            time.sleep(2 if fed else 30)
             continue
         idle_logged = False
         try:

@@ -1,9 +1,16 @@
-"""Job runner for the TAAFT-only site.
+"""Job registry and local state for the TAAFT site.
 
-The Render free container (512MB) cannot host Chromium, so the site itself
-never launches a browser. Instead it dispatches each job to GitHub Actions
-(public repo = free minutes, 7GB RAM), where ``taaft_site/runner_job.py``
-automates TAAFT and uploads the finished scenes back to the site.
+The registry is in-memory but journaled to disk (``DATA_DIR/jobs/<id>/job.json``)
+so a continuously running site survives restarts: whatever was queued or half
+rendered comes back as ``queued`` and is picked up again.
+
+Execution paths (``JOB_DISPATCH``):
+
+- ``embedded`` — the site runs the agent itself, in a background thread
+  (``taaft_site/embedded.py``). This is how ``python -m taaft_site`` works.
+- ``github`` — dispatch each job to GitHub Actions (default on the cloud host).
+- ``none`` — leave jobs ``queued`` for an external runner
+  (``taaft_site/runner_job.py`` with ``RUNNER_MODE=poll``).
 """
 
 from __future__ import annotations
@@ -21,8 +28,31 @@ import requests
 
 from agent.core.errors import AgentError
 
-DATA_DIR = Path("/app/data")
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_PROFILE_DIR = ROOT / ".taaft_chrome_profile"
 SCENE_SECONDS = 8.0
+MAX_SCENES = 8
+DEFAULT_SCENES = 1
+
+
+def _data_dir() -> Path:
+    override = os.environ.get("DATA_DIR", "").strip()
+    if override:
+        return Path(override)
+    if Path("/app").is_dir():  # container image (Dockerfile.taaft_site)
+        return Path("/app/data")
+    return ROOT / "data" / "taaft_site"
+
+
+DATA_DIR = _data_dir()
+
+
+def profile_dir() -> Path | None:
+    """Persistent real-Chrome profile, when the operator has one on this machine."""
+    override = os.environ.get("TAAFT_PROFILE_DIR", "").strip()
+    if override:
+        return Path(override)
+    return DEFAULT_PROFILE_DIR if DEFAULT_PROFILE_DIR.exists() else None
 
 
 def ffmpeg(args: list[str]) -> None:
@@ -56,20 +86,35 @@ def normalize_clip(raw: Path, final: Path) -> Path:
 
 
 class JobRunner:
-    """In-memory job registry; execution is delegated to GitHub Actions."""
+    """Job registry; who executes a job depends on ``JOB_DISPATCH``."""
 
     def __init__(self) -> None:
         self.jobs: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
         self._active: str | None = None
+        self._load_jobs()
 
     # ----- session management -----
 
     def session_path(self) -> Path:
         return DATA_DIR / "session.json"
 
+    def auth(self) -> tuple[str, Path] | None:
+        """How the agent can reach TAAFT: ('profile'|'storage_state', path)."""
+        preferred = os.environ.get("TAAFT_AUTH", "").strip().lower()
+        profile = profile_dir()
+        if preferred == "profile" and profile is not None:
+            return ("profile", profile)
+        if preferred == "session":
+            path = self.session_path()
+            return ("storage_state", path) if path.exists() else None
+        if profile is not None:
+            return ("profile", profile)
+        path = self.session_path()
+        return ("storage_state", path) if path.exists() else None
+
     def session_connected(self) -> bool:
-        return self.session_path().exists()
+        return self.auth() is not None
 
     def save_session(self, payload: bytes) -> int:
         parsed = json.loads(payload.decode("utf-8"))
@@ -78,6 +123,38 @@ class JobRunner:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.session_path().write_bytes(payload)
         return len(payload)
+
+    # ----- persistence -----
+
+    def _job_dir(self, job_id: str) -> Path:
+        return DATA_DIR / "jobs" / job_id
+
+    def save_job(self, job: dict[str, Any]) -> None:
+        path = self._job_dir(job["job_id"]) / "job.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(".json.tmp")
+        temp.write_text(json.dumps(job, indent=2), encoding="utf-8")
+        os.replace(temp, path)
+
+    def _load_jobs(self) -> None:
+        base = DATA_DIR / "jobs"
+        if not base.is_dir():
+            return
+        for path in sorted(base.glob("*/job.json")):
+            try:
+                job = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(job, dict) or not job.get("job_id") or "scenes" not in job:
+                continue
+            if job.get("status") not in ("completed", "failed"):
+                # Interrupted by a restart: re-queue, keeping finished scenes.
+                job["status"] = "queued"
+                for entry in job["scenes"]:
+                    if entry.get("status") != "done":
+                        entry["status"] = "pending"
+                        entry["generation_id"] = None
+            self.jobs[job["job_id"]] = job
 
     # ----- GitHub dispatch -----
 
@@ -125,13 +202,14 @@ class JobRunner:
     def public_view(self, job: dict[str, Any]) -> dict[str, Any]:
         return job  # plain dicts already JSON-safe
 
-    def create_job(self, prompt: str, scene_count: int) -> dict[str, Any]:
-        scene_count = max(1, min(int(scene_count), 8))
+    def create_job(self, prompt: str, scene_count: int, origin: str = "manual") -> dict[str, Any]:
+        scene_count = max(1, min(int(scene_count), MAX_SCENES))
         job_id = uuid.uuid4().hex[:12]
-        job = {
+        job: dict[str, Any] = {
             "job_id": job_id,
             "prompt": prompt,
             "scene_count": scene_count,
+            "origin": origin,
             "status": "queued",
             "error": None,
             "created_at": time.time(),
@@ -142,14 +220,29 @@ class JobRunner:
         }
         with self._lock:
             self.jobs[job_id] = job
+            self.save_job(job)
         if os.environ.get("JOB_DISPATCH", "github").strip().lower() == "github":
             self.dispatch_job(job)
             job["status"] = "dispatched"
             self._active = job_id
-        else:
-            # external runner mode: job stays queued until a runner claims it
-            job["status"] = "queued"
+            self.save_job(job)
+        # embedded / none: the job stays "queued" until a runner claims it
         return job
+
+    def next_queued(self) -> dict[str, Any] | None:
+        """Claim the oldest queued job for in-process execution."""
+        with self._lock:
+            queued = sorted(
+                (job for job in self.jobs.values() if job["status"] == "queued"),
+                key=lambda job: job["created_at"],
+            )
+            if not queued:
+                return None
+            job = queued[0]
+            job["status"] = "running"
+            self._active = job["job_id"]
+            self.save_job(job)
+            return job
 
     def claim_job(self, job_id: str) -> dict[str, Any]:
         job = self.jobs.get(job_id)
@@ -159,28 +252,43 @@ class JobRunner:
             raise ValueError(f"job {job_id} is {job['status']}, not queued")
         job["status"] = "dispatched"
         self._active = job_id
+        self.save_job(job)
         return job
 
-    # ----- runner callbacks (called by GitHub Actions via the API) -----
+    # ----- runner callbacks -----
 
     def update_progress(self, job_id: str, scene: int, **updates: Any) -> None:
         job = self.jobs.get(job_id)
         if job is None:
             raise KeyError(job_id)
-        entry = job["scenes"][scene - 1]
-        entry.update(updates)
-        if job["status"] in ("queued", "dispatched"):
-            job["status"] = "running"
+        with self._lock:
+            entry = job["scenes"][scene - 1]
+            entry.update(updates)
+            if job["status"] in ("queued", "dispatched"):
+                job["status"] = "running"
+            self.save_job(job)
 
     def set_filename(self, job_id: str, scene: int, filename: str) -> None:
         job = self.jobs.get(job_id)
         if job is None:
             raise KeyError(job_id)
-        safe = Path(filename).name
         entry = job["scenes"][scene - 1]
-        entry["filename"] = safe
-        target = DATA_DIR / "jobs" / job_id
-        target.mkdir(parents=True, exist_ok=True)
+        entry["filename"] = Path(filename).name
+        self._job_dir(job_id).mkdir(parents=True, exist_ok=True)
+        self.save_job(job)
+
+    def attach_file(self, job_id: str, filename: str) -> None:
+        """Mark the scene that owns ``filename`` as done."""
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        safe = Path(filename).name
+        with self._lock:
+            for entry in job["scenes"]:
+                if safe == f"scene_{entry['scene']:02d}.mp4":
+                    entry["filename"] = safe
+                    entry["status"] = "done"
+            self.save_job(job)
 
     def store_file(self, job_id: str, filename: str, payload: bytes) -> Path:
         job = self.jobs.get(job_id)
@@ -189,19 +297,29 @@ class JobRunner:
         safe = Path(filename).name
         if not safe.endswith(".mp4"):
             raise ValueError("only mp4 files are accepted")
-        path = DATA_DIR / "jobs" / job_id / safe
+        path = self._job_dir(job_id) / safe
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(payload)
         return path
+
+    def forget_job(self, job_id: str) -> None:
+        """Drop a finished job from the registry (its directory is removed elsewhere)."""
+        with self._lock:
+            job = self.jobs.get(job_id)
+            if job is None or job["status"] in ("queued", "running", "dispatched"):
+                return
+            self.jobs.pop(job_id, None)
 
     def complete_job(self, job_id: str, error: str | None = None) -> None:
         job = self.jobs.get(job_id)
         if job is None:
             raise KeyError(job_id)
-        if self._active == job_id:
-            self._active = None
-        if error:
-            job["status"] = "failed"
-            job["error"] = error[:600]
-        else:
-            job["status"] = "completed"
+        with self._lock:
+            if self._active == job_id:
+                self._active = None
+            if error:
+                job["status"] = "failed"
+                job["error"] = error[:600]
+            else:
+                job["status"] = "completed"
+            self.save_job(job)

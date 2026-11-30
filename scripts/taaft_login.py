@@ -6,7 +6,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agent.providers.taaft import GEN_URL, LOGIN_URL, TaaftProvider
+from agent.providers.taaft import GEN_URL, TaaftProvider
+
+ACCOUNT = "indasinobel55@gmail.com"
 
 
 def main() -> None:
@@ -31,8 +33,11 @@ def main() -> None:
             **kwargs,
         )
         page = context.pages[0] if context.pages else context.new_page()
-        page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=90000)
-        print("Log in to TAAFT in the opened Chrome window...")
+        # Straight to the generator: if the stored login is gone, TAAFT shows its
+        # own sign-in (Google) on this page instead of a separate login route.
+        page.goto(GEN_URL, wait_until="domcontentloaded", timeout=90000)
+        print(f"Sign in as {ACCOUNT} in the Chrome window that opened.")
+        print(f"  url: {page.url}")
         deadline = time.time() + 600
         authed = False
         while time.time() < deadline:
@@ -40,13 +45,22 @@ def main() -> None:
             try:
                 account = provider._api_json(page, "/api/account/?obj_type=0&obj_id=0")
                 if account.get("id"):
-                    print("Logged in! account_id:", account.get("id"))
+                    email = str(account.get("email") or (account.get("user") or {}).get("email") or "")
+                    print(f"Logged in! account_id: {account.get('id')}" + (f" ({email})" if email else ""))
                     authed = True
                     break
             except Exception:
                 pass
         if authed:
+            # Prove the generator itself is usable, not just that /api/account
+            # answered - a stale session lands on accounts.google.com instead.
             page.goto(GEN_URL, wait_until="domcontentloaded", timeout=90000)
+            try:
+                provider._wait_for_generator(page, timeout=120)
+                print("Generator page ready (prompt box present, no Cloudflare challenge).")
+            except Exception as exc:  # noqa: BLE001
+                print(f"WARNING: login stored but generator did not load: {exc}")
+                print(f"  last url: {page.url}")
             print("Session saved to .taaft_chrome_profile - you can close the window now.")
             time.sleep(3)
         else:

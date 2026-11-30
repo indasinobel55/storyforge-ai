@@ -52,14 +52,23 @@
 </head>
 <body>
   <h1>TAAFT Agent</h1>
-  <div class="sub">Fully online text-to-video automation of <b>thisagentdoesnotexist.com</b> &mdash; nothing else.</div>
+  <div class="sub">The agent runs inside this site, continuously &mdash; text-to-video automation of <b>thisagentdoesnotexist.com</b>.</div>
+
+  <div class="card" id="agentCard">
+    <div class="row" style="justify-content: space-between">
+      <strong>Agent</strong>
+      <span class="badge" id="agentBadge">checking…</span>
+    </div>
+    <div class="hint" id="agentMsg">waiting for the first status poll…</div>
+    <div class="hint" id="autopilotMsg"></div>
+  </div>
 
   <div class="card" id="sessionCard">
     <div class="row" style="justify-content: space-between">
       <strong>TAAFT session</strong>
       <span class="badge" id="sessionBadge">checking…</span>
     </div>
-    <label for="sessionFile">Upload Playwright storage_state JSON (login on your PC, export, upload here)</label>
+    <label for="sessionFile">Storage_state JSON &mdash; only needed when this machine has no logged-in Chrome profile</label>
     <input type="password" id="siteToken" placeholder="X-Site-Token (if set on the server)">
     <div class="row" style="margin-top:10px">
       <input type="file" id="sessionFile" accept=".json" style="flex:1">
@@ -106,9 +115,52 @@ async function refreshSession() {
     const r = await fetch("/api/session");
     const j = await r.json();
     const b = $("sessionBadge");
-    if (j.connected) { b.textContent = "connected"; b.className = "badge done"; }
-    else { b.textContent = "not connected"; b.className = "badge failed"; }
+    if (j.connected) {
+      b.textContent = j.mode === "profile" ? "local Chrome profile" : "uploaded session";
+      b.className = "badge done";
+    } else { b.textContent = "not connected"; b.className = "badge failed"; }
   } catch { $("sessionBadge").textContent = "offline"; }
+}
+
+async function refreshAgent() {
+  const b = $("agentBadge"), m = $("agentMsg");
+  try {
+    const r = await fetch("/api/agent");
+    const j = await r.json();
+    const state = j.state || "unknown";
+    b.textContent = state;
+    b.className = "badge " + (state === "rendering" ? "running" : state === "error" || state === "waiting-session" ? "failed" : state === "idle" ? "done" : "");
+    if (state === "rendering") {
+      const scene = j.scene ? `scene ${j.scene}/${j.scene_count}` : "starting browser";
+      m.textContent = `${scene} — job ${j.job_id}` + (j.auth === "profile" ? " (local Chrome)" : "");
+    } else if (state === "waiting-session") {
+      m.textContent = "no TAAFT session yet — upload a storage_state JSON, or run with a logged-in local Chrome profile";
+    } else if (state === "error") {
+      m.textContent = (j.last_error || "last job failed; waiting for the next one")
+        + (j.retry_in ? ` — next attempt in ${j.retry_in}s` : "");
+    } else if (state === "idle") {
+      const ap = j.autopilot || {};
+      m.textContent = ap.enabled
+        ? "running continuously — autopilot is starting the next film"
+        : "running continuously — waiting for a job in the queue";
+    } else if (state === "disabled" || state === "not-embedded") {
+      m.textContent = "the agent is not embedded in this deployment (jobs are dispatched elsewhere)";
+    } else {
+      m.textContent = state;
+    }
+    const ap = j.autopilot, am = $("autopilotMsg");
+    if (ap && ap.enabled) {
+      am.textContent = `Autopilot: ${ap.produced} film(s) made from ${ap.stories} story/stories · next: ${ap.next_title || "—"} · chapter ${ap.chapter}`
+        + (j.keep_awake ? " · PC kept awake" : "");
+    } else if (ap && ap.enabled === false) {
+      am.textContent = "Autopilot is off (AUTOPILOT=0) — only jobs you submit are rendered.";
+    } else {
+      am.textContent = "";
+    }
+  } catch {
+    b.textContent = "offline"; b.className = "badge failed";
+    m.textContent = "site unreachable";
+  }
 }
 
 $("uploadBtn").onclick = async () => {
@@ -170,6 +222,8 @@ $("goBtn").onclick = async () => {
 };
 
 refreshSession();
+refreshAgent();
+setInterval(refreshAgent, 3000);
 </script>
 </body>
 </html>
