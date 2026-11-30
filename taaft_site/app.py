@@ -119,7 +119,9 @@ async def create_job(body: "JobRequest", x_site_token: str | None = Header(defau
     prompt = (body.prompt or "").strip()
     if len(prompt) < 20:
         raise HTTPException(status_code=400, detail="prompt too short (min 20 chars)")
-    if not runner.session_connected():
+    # With JOB_DISPATCH=none this host only holds a queue: the runner that
+    # claims the job owns the TAAFT login, so a local session is not required.
+    if os.environ.get("JOB_DISPATCH", "github").strip().lower() != "none" and not runner.session_connected():
         raise HTTPException(status_code=409, detail="no TAAFT session; connect an account first")
     job = runner.create_job(prompt, body.scene_count)
     return runner.public_view(job)
