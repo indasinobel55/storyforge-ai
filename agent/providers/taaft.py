@@ -439,6 +439,24 @@ class TaaftProvider(VideoProvider):
                 detail={"quota": quota},
             )
 
+    def _wait_generator_ready(self, page, timeout: int = 240) -> None:
+        """Wait out an in-flight generation.
+
+        TAAFT allows one active generation per account and covers the form with
+        a ``generate_wrap loading`` overlay while one runs, so clicking generate
+        is intercepted. Waiting here is what makes a run after an interrupted
+        job succeed instead of failing on a 30 s click timeout.
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                if page.locator(".generate_wrap.loading").count() == 0:
+                    return
+            except Exception:
+                pass
+            time.sleep(2)
+        raise GenerationError("TAAFT generator stayed busy; a generation is still running")
+
     def _sync_submit(self, prompt: str, tier: str, orientation: str, reference: Path | None) -> dict:
         with self._browser_page() as page:
             page.locator("#user_input").fill(prompt)
@@ -447,6 +465,7 @@ class TaaftProvider(VideoProvider):
             self._set_tier(page, tier)
             self._set_orientation(page, orientation)
             self._set_enhance(page, self.enhance, extend=False)
+            self._wait_generator_ready(page)
             with page.expect_response(
                 lambda response: "/api/video-generation" in response.url
                 and response.request.method == "POST",
